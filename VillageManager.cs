@@ -47,7 +47,7 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
         "STR Tattoos - Ngakanu",
         "DEX Tattoos - Te Onui",
         "INT Tattoos - Moti Aro",
-        "Divines - Verisium to Kalguur",
+        "Divines - bulk bars to Kalguur",
     ];
 
     private sealed record BarSpec(string Name, string ResourceId, int Value);
@@ -1326,7 +1326,8 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
             ImGui.SameLine();
             ImGui.TextColored(Col(0.55f, 0.75f, 1f), "3.29");
             ImGui.TextColored(Col(0.65f, 0.65f, 0.65f),
-                "Bars use their 3.29 values. For bulk shipments, dust is matched 1:1 to bar value.");
+                "Bars use their 3.29 values. Dust is matched 1:1 only on currency-focused shipments -- " +
+                "it does not affect runegraft or tattoo rewards.");
             ImGui.Separator();
 
             if (strategy == 0)
@@ -1356,8 +1357,8 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
                 else if (strategy == 7) RenderPortStrategy(vs, "INT Tattoos", "Moti Aro", "INT tattoo pool. Both Bismuth and Verisium target currency.", target);
                 else
                 {
-                    ImGui.TextWrapped("Divine-focused method: send only Verisium Bars to Kalguur and match their shipment value with Theurgic Dust. Stop adding dust after it matches the bars because returns diminish heavily.");
-                    RenderBulkAdvice(vs, "Divine shipment", "Kalguur", BarSpecs.Where(x => x.Name.StartsWith("Verisium")), target);
+                    ImGui.TextWrapped("Divine-focused method: send bars to Kalguur and match their shipment value with Theurgic Dust. Currency quantity and rarity scale with the NUMBER of ores/bars sent, not with shipment value, so the cheapest bars are loaded first -- 4m of Crimson Iron Bars is 250,000 units where 4m of Verisium Bars is only 44,444.");
+                    RenderBulkAdvice(vs, "Divine shipment", "Kalguur", BarSpecs, target, includeDust: true);
                 }
             }
         }
@@ -1634,17 +1635,32 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
     private void RenderPortStrategy(VillageScreen vs, string reward, string port, string instructions, int target)
     {
         ImGui.Spacing();
-        ImGui.TextWrapped($"How to: choose {port}, load the recommended bars below, then add the same shipment value in dust. Reward goal: {reward}. {instructions}");
-        RenderBulkAdvice(vs, reward, port, BarSpecs.Where(x => !x.Name.StartsWith("Verisium")), target);
+        ImGui.TextWrapped($"How to: choose {port}, then load the recommended bars below. Do NOT add dust: runegrafts and tattoos are rolled on shipment value from non-dust resources only. Reward goal: {reward}. {instructions}");
+        RenderBulkAdvice(vs, reward, port, BarSpecs, target, includeDust: false);
     }
 
-    private void RenderBulkAdvice(VillageScreen vs, string title, string port, IEnumerable<BarSpec> candidates, int target)
+    /// <summary>
+    /// Recommends a cargo of bars reaching <paramref name="target"/> shipment value, optionally
+    /// matched 1:1 with dust.
+    ///
+    /// Dust is opt-in because it only pays on one of the two reward systems. Runegrafts and
+    /// tattoos roll on shipment value from non-dust resources, so dust buys nothing there;
+    /// generic currency rewards do scale with it. See the wiki, and the in-game test recorded
+    /// in the pull request that introduced this parameter.
+    /// </summary>
+    private void RenderBulkAdvice(VillageScreen vs, string title, string port, IEnumerable<BarSpec> candidates, int target, bool includeDust)
     {
         var specs = candidates.ToList();
         var rows = new List<CargoLine>();
         long accumulated = 0;
 
-        foreach (var spec in specs.OrderByDescending(x => x.Value))
+        // Cheapest bars first, which is the opposite of what a value target alone would suggest.
+        // Every bar is interchangeable for the value that drives runegrafts and tattoos, so the
+        // choice is free there -- and currency quantity/rarity scale with the NUMBER of ores and
+        // bars sent, on a logarithmic curve, with shipment value having no effect on the odds.
+        // Filling from the cheapest bar therefore carries far more units for the same value and
+        // strictly dominates: 4m buys 250,000 Crimson Iron Bars against 44,444 Verisium Bars.
+        foreach (var spec in specs.OrderBy(x => x.Value))
         {
             var have = FindResourceAmountById(vs, spec.ResourceId);
             var stillNeeded = Math.Max(0L, target - accumulated);
@@ -1673,14 +1689,36 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
             ImGui.TableHeadersRow();
             foreach (var row in rows)
                 DrawCargoTableRow(row);
-            DrawCargoTableRow(new CargoLine(port, "Theurgic Dust", dustHave, dustToAdd, (int)Math.Min(int.MaxValue, missingDust), dustToAdd));
+            if (includeDust)
+                DrawCargoTableRow(new CargoLine(port, "Theurgic Dust", dustHave, dustToAdd, (int)Math.Min(int.MaxValue, missingDust), dustToAdd));
             ImGui.EndTable();
         }
 
-        var ready = accumulated >= target && dustHave >= accumulated;
-        ImGui.TextColored(ready ? ColGreen : ColRed,
-            ready ? $"READY: {accumulated:N0} bar value + {accumulated:N0} dust"
-                  : $"Missing: {missingBarValue:N0} bar value; {Math.Max(0, accumulated - dustHave):N0} dust to match the currently selected bars");
+        if (includeDust)
+        {
+            var ready = accumulated >= target && dustHave >= accumulated;
+            ImGui.TextColored(ready ? ColGreen : ColRed,
+                ready ? $"READY: {accumulated:N0} bar value + {accumulated:N0} dust"
+                      : $"Missing: {missingBarValue:N0} bar value; {Math.Max(0, accumulated - dustHave):N0} dust to match the currently selected bars");
+        }
+        else
+        {
+            ImGui.TextColored(accumulated >= target ? ColGreen : ColRed,
+                accumulated >= target
+                    ? $"READY: {accumulated:N0} bar value, no dust"
+                    : $"Missing: {missingBarValue:N0} bar value");
+        }
+
+        // A shipment carrying only one type of ore has its currency reward capped at 500 items
+        // instead of 800, so a second bar type is worth roughly 60% more currency for no extra
+        // shipment value. Warn rather than splitting the plan automatically: the wiki's companion
+        // note about a resource-ratio penalty is flagged as needing a retest since 3.28, so how
+        // even the split has to be is not settled.
+        if (rows.Count(x => x.Add > 0) < 2)
+        {
+            ImGui.TextColored(Col(1f, 0.8f, 0.3f),
+                "Only one bar type: currency rewards cap at 500 items instead of 800. Add a second bar type.");
+        }
     }
 
     private int FindResourceAmount(VillageScreen vs, params string[] tokens)
