@@ -1703,17 +1703,56 @@ public class VillageManager : BaseSettingsPlugin<VillageManagerSettings>
         vs.ZoneLoadResources.Resources.Keys.FirstOrDefault(x =>
             string.Equals(x.Id, resourceId, StringComparison.OrdinalIgnoreCase))?.Export?.Name ?? resourceId;
 
+    // The six destination ports' quota structs sit in one contiguous array, 24 bytes apart.
+    // ExileCore's VillageScreen.PortRequests stops one entry short of it, which is the whole
+    // reason Moti Aro needed a tooltip scrape. Confirmed by materialising entries past the end
+    // of that list: the next index carries a well-formed request list, the one after is empty,
+    // and later ones are garbage.
+    private const int PortRequestStride = 24;
+
     private List<QuotaLine> GetPortQuota(VillageScreen vs, int portIndex)
     {
-        if (portIndex == 6) return _motiAroQuota;
-        if (portIndex <= 0 || portIndex > (vs.PortRequests?.Count ?? 0)) return null;
-        return vs.PortRequests[portIndex - 1]?.Requests?
+        if (portIndex <= 0 || portIndex >= PortDisplayNames.Length) return null;
+
+        var port = ResolvePortRequest(vs, portIndex);
+        if (port == null) return portIndex == 6 ? _motiAroQuota : null;
+
+        return port.Requests?
             .Where(x => x?.ResourceType != null)
             .Select(x => new QuotaLine(x.ResourceType.Id, x.ResourceType.Name,
                 x.DeliveredAmount, x.RequestedAmount,
                 (int)Math.Round(x.RequestMarkup *
                     (100 + vs.VillageStats.GetValueOrDefault(GameStat.VillagePortQuotaEffectivenessPct)) / 10f)))
             .ToList();
+    }
+
+    /// <summary>
+    /// The port's quota struct, read from ExileCore's list where it exposes one and straight from
+    /// the array otherwise.
+    ///
+    /// Indexing off the list's own Count rather than a hardcoded 5 means this keeps working if
+    /// ExileCore's reader is ever fixed: the port would then come from the list, and the read
+    /// past the end would land on the empty terminator and fall back instead of inventing data.
+    /// </summary>
+    private VillagePortRequest ResolvePortRequest(VillageScreen vs, int portIndex)
+    {
+        var list = vs.PortRequests;
+        if (list == null || list.Count == 0) return null;
+        if (portIndex <= list.Count) return list[portIndex - 1];
+        if (portIndex != list.Count + 1) return null;
+
+        try
+        {
+            var address = list[0].Address + (long)PortRequestStride * list.Count;
+            var port = GameController.Game.GetObject<VillagePortRequest>(address);
+            return port?.Requests is { Count: > 0 } ? port : null;
+        }
+        catch
+        {
+            // Reading past what ExileCore vouches for is best-effort by definition; the tooltip
+            // scrape remains as the fallback.
+            return null;
+        }
     }
 
     private void CaptureMotiAroQuotaFromUi()
